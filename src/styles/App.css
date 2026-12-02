@@ -92,6 +92,22 @@
 
 .caption-bottom.is-hidden { opacity: 0; }
 
+/* ── Pose readout ──
+ * Bottom-right technical micro-detail: current yaw / pitch / frame.
+ * Tabular numerals so the text never jitters as values change. */
+.pose-readout {
+  position: fixed;
+  z-index: 10;
+  right: calc(1.25rem + env(safe-area-inset-right));
+  bottom: calc(1.1rem + env(safe-area-inset-bottom));
+  pointer-events: none;
+  font-size: 0.62rem;
+  letter-spacing: 0.18em;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 /* ── Preloader ──
  * Same #050505 field as the experience, same persistent canvas beneath.
  * Fades out (opacity only) once the neutral frame is drawn — nothing
@@ -165,12 +181,22 @@
   }
 }
 
-/* Mobile: largest square that fits, still flush with the bottom edge */
+/* Mobile: largest square that fits, still flush with the bottom edge.
+   Phase 02 (composition-simulated from the real frames): a 100vw
+   square on a tall phone left >50% of the viewport as dead black
+   above the subject. The stage now overflows the sides slightly —
+   the subject is centred (alpha centroid x ≈ 255/512 in every frame)
+   and only shoulder/empty alpha is cropped — filling the height.
+   Trade-off, accepted: pointer normalisation is relative to the
+   canvas, so a screen-edge touch reaches ≈ ±17° of the ±20° yaw
+   range instead of the extremes. */
 @media (max-width: 600px) {
   .portrait-stage {
-    --portrait-side: min(98vw, 84dvh);
+    --portrait-side: min(118vw, 92dvh);
   }
   .caption-work { display: none; }
+  /* The centred hint and the right-aligned readout would collide. */
+  .pose-readout { display: none; }
 }
 
 /* Small phones (320px): keep captions from crowding the portrait */
