@@ -15,12 +15,23 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useFramePreloader } from '../features/portrait/useFramePreloader.js';
 import PortraitCanvas from '../features/portrait/PortraitCanvas.jsx';
+import HalftoneOverlay from '../features/portrait/HalftoneOverlay.jsx';
+import { resolveHalftoneEnabled } from '../features/portrait/openingMode.js';
 import '../styles/App.css';
 
 const FADE_MS = 700;
+const HALFTONE_FADE_MS = 1500;
 
 export default function App() {
-  const { getImage, loadedSet, criticalProgress, prioritize } = useFramePreloader();
+  const { getImage, loadedSet, criticalProgress, prioritize, isCenterLoaded } = useFramePreloader();
+  // Opening variant, decided once at startup: ?halftone=1 / ?halftone=0,
+  // default off (see openingMode.js). Never under reduced motion.
+  const [halftoneEnabled] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    return !reduced && resolveHalftoneEnabled(window.location.search);
+  });
+  const [halftoneGone, setHalftoneGone] = useState(false);
   const [loaderGone, setLoaderGone] = useState(false);
   const [hasInteracted, setHasInteracted] = useState(false);
   // Phase 02: the fade is gated on the first frame *actually painted*
@@ -36,6 +47,13 @@ export default function App() {
     const t = setTimeout(() => setLoaderGone(true), FADE_MS);
     return () => clearTimeout(t);
   }, [firstDrawn]);
+
+  // Halftone opening: unmount the overlay once its slower fade completes.
+  useEffect(() => {
+    if (!firstDrawn || !halftoneEnabled) return;
+    const t = setTimeout(() => setHalftoneGone(true), HALFTONE_FADE_MS);
+    return () => clearTimeout(t);
+  }, [firstDrawn, halftoneEnabled]);
 
   useEffect(() => {
     const mark = () => setHasInteracted(true);
@@ -101,6 +119,13 @@ export default function App() {
           prioritize={prioritize}
           onFirstDraw={handleFirstDraw}
         />
+        {halftoneEnabled && !halftoneGone && (
+          <HalftoneOverlay
+            getImage={getImage}
+            isCenterLoaded={isCenterLoaded}
+            revealed={firstDrawn}
+          />
+        )}
       </div>
     </div>
   );
