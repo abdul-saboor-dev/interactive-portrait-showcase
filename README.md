@@ -50,7 +50,7 @@ Nothing waits for all 340 frames:
   and the frames ahead of the movement direction to the front.
 - Deduplication, bounded retries (2, with backoff), adaptive concurrency
   (2 on Save-Data / slow-2g, otherwise 6), abort on unmount.
-- Decoded frames live in a bounded LRU cache (180 frames, neutral pinned);
+- Decoded frames live in a bounded LRU cache whose budget adapts to the device (40–168 frames by tier — Save-Data/2g/low-RAM, mobile, standard, spacious — neutral pinned, and the on-screen pose neighbourhood protected from eviction);
   evicted `ImageBitmap`s are `close()`d. A decoded frame is ~1 MiB, so an
   unbounded cache could pin ~340 MiB — the budget keeps memory flat.
 - A frame that fails permanently is skipped: the renderer falls back to

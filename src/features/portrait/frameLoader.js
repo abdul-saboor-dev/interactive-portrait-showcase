@@ -23,6 +23,7 @@ import {
   NEUTRAL_COL, NEUTRAL_ROW, gridToIndex,
 } from './frameData.js';
 import { FrameCache } from './frameCache.js';
+import { resolveCacheBudget } from './cacheBudget.js';
 
 export const CENTER_IDX = gridToIndex(NEUTRAL_COL, NEUTRAL_ROW); // 189
 const MAX_RETRIES = 2;
@@ -52,7 +53,8 @@ export class FrameLoader {
   constructor({
     decodeFrame = defaultDecodeFrame,
     concurrency = defaultConcurrency(),
-    cacheSize = 180,
+    cacheSize = null,
+    cacheBudget = null,
     onProgress = null,
     retryDelayMs = 300,
   } = {}) {
@@ -60,7 +62,17 @@ export class FrameLoader {
     this.concurrency = concurrency;
     this.onProgress = onProgress;
     this.retryDelayMs = retryDelayMs;
-    this.cache = new FrameCache(cacheSize);
+    // Device-aware decoded budget (cacheBudget.js): an explicit
+    // cacheSize still wins (tests, tuning), otherwise the tier for
+    // this device decides — 40 MiB constrained … 168 MiB spacious.
+    this.cacheBudget = cacheBudget ?? resolveCacheBudget();
+    // When a decoded frame is evicted it must also leave loadedSet,
+    // or frame selection would keep targeting a frame getImage()
+    // can no longer return (Phase 02 fix). It can be re-fetched
+    // on demand via prioritize().
+    this.cache = new FrameCache(cacheSize ?? this.cacheBudget.maxEntries, {
+      onEvict: (idx) => { this.loadedSet.delete(idx); },
+    });
     this.cache.pin(CENTER_IDX);
     this.loadedSet = new Set();
     const { critical, near, rest } = buildStagedOrder();
@@ -168,13 +180,21 @@ export class FrameLoader {
   }
 
   /** Move frames around (col,row) — and ahead along the movement
-   *  direction — to the front of the queue. Dedup-safe. */
+   *  direction — to the front of the queue. Dedup-safe.
+   *  Also: (a) protects that neighbourhood from cache eviction while
+   *  it is on/near screen, and (b) re-queues frames that were evicted
+   *  earlier, so returning to a pose re-fetches instead of hesitating
+   *  on a missing frame. */
   prioritize(col, row, dirCol = 0, dirRow = 0) {
     if (this.destroyed) return;
-    const wanted = predictiveIndices(col, row, dirCol, dirRow)
-      .filter((idx) => !this.loadedSet.has(idx) && !this.inFlight.has(idx) && this.queued.has(idx));
+    const around = predictiveIndices(col, row, dirCol, dirRow);
+    this.cache.setProtected(around);
+    const wanted = around.filter(
+      (idx) => !this.loadedSet.has(idx) && !this.inFlight.has(idx),
+    );
     if (wanted.length === 0) return;
     const wantedSet = new Set(wanted);
+    for (const idx of wanted) this.queued.add(idx);
     this.queue = [...wanted, ...this.queue.filter((idx) => !wantedSet.has(idx))];
     this._pump();
   }
