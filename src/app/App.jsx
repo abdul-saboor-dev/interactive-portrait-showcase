@@ -12,7 +12,7 @@
  * for all 340 frames and never shows invented percentages.
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useFramePreloader } from '../features/portrait/useFramePreloader.js';
 import PortraitCanvas from '../features/portrait/PortraitCanvas.jsx';
 import '../styles/App.css';
@@ -20,16 +20,22 @@ import '../styles/App.css';
 const FADE_MS = 700;
 
 export default function App() {
-  const { getImage, loadedSet, isCenterLoaded, criticalProgress, prioritize } = useFramePreloader();
+  const { getImage, loadedSet, criticalProgress, prioritize } = useFramePreloader();
   const [loaderGone, setLoaderGone] = useState(false);
   const [hasInteracted, setHasInteracted] = useState(false);
+  // Phase 02: the fade is gated on the first frame *actually painted*
+  // by the canvas (onFirstDraw), not just on the loader's decoded
+  // report — the overlay can never lift over an empty canvas, and the
+  // portrait underneath is already at its final size and position.
+  const [firstDrawn, setFirstDrawn] = useState(false);
+  const handleFirstDraw = useCallback(() => setFirstDrawn(true), []);
 
-  // Once the centre frame is in, fade the overlay out, then unmount it.
+  // Once the first frame is painted, fade the overlay out, then unmount.
   useEffect(() => {
-    if (!isCenterLoaded) return;
+    if (!firstDrawn) return;
     const t = setTimeout(() => setLoaderGone(true), FADE_MS);
     return () => clearTimeout(t);
-  }, [isCenterLoaded]);
+  }, [firstDrawn]);
 
   useEffect(() => {
     const mark = () => setHasInteracted(true);
@@ -54,10 +60,10 @@ export default function App() {
       {/* ── Cinematic preloader (overlay; the canvas lives underneath) ── */}
       {!loaderGone && (
         <div
-          className={`preloader${isCenterLoaded ? ' is-done' : ''}`}
+          className={`preloader${firstDrawn ? ' is-done' : ''}`}
           role="status"
           aria-label={`Loading portrait, ${criticalPct} percent of the opening frames ready`}
-          aria-hidden={isCenterLoaded}
+          aria-hidden={firstDrawn}
         >
           <div className="preloader-inner">
             <p className="preloader-name">Abdul&nbsp;Saboor</p>
@@ -82,6 +88,10 @@ export default function App() {
         Move to look around
       </footer>
 
+      {/* Pose readout: written directly by the canvas on frame change
+          (no React re-render); decorative technical micro-detail. */}
+      <div id="pose-readout" className="pose-readout" aria-hidden="true" />
+
       {/* ── Portrait Stage (single persistent canvas) ── */}
       <div className="portrait-stage" onContextMenu={(e) => e.preventDefault()}>
         <PortraitCanvas
@@ -89,6 +99,7 @@ export default function App() {
           loadedSet={loadedSet}
           isCenterLoaded={isCenterLoaded}
           prioritize={prioritize}
+          onFirstDraw={handleFirstDraw}
         />
       </div>
     </div>

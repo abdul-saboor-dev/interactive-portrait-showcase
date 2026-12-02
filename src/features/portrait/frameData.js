@@ -191,6 +191,27 @@ export function damp(current, target, dtMs, tauMs, reducedMotion = false) {
   return current + (target - current) * alpha;
 }
 
+/** Euclidean angular distance (degrees) between two poses. */
+export function poseDistanceDeg(aYaw, aPitch, bYaw, bPitch) {
+  return Math.hypot(aYaw - bYaw, aPitch - bPitch);
+}
+
+/**
+ * Distance-aware transition durations (Phase 02).
+ * Phase 01 used fixed 500 ms returns / 120 ms handoffs regardless of
+ * distance: a 2° nudge and a 28° sweep took the same time, so the far
+ * return felt rushed and the near handoff felt sluggish — a visible
+ * velocity discontinuity at both ends. Duration now scales with the
+ * angular distance, clamped to a calm range.
+ */
+export function returnDurationMs(distanceDeg) {
+  return clamp(280 + distanceDeg * 14, 280, 850);
+}
+
+export function handoffDurationMs(distanceDeg) {
+  return clamp(90 + distanceDeg * 6, 90, 260);
+}
+
 /** Cubic ease-in-out, t ∈ [0,1] → [0,1]. */
 export function easeInOutCubic(t) {
   const x = clamp(t, 0, 1);

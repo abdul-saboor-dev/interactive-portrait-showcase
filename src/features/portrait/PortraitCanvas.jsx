@@ -45,6 +45,9 @@ import {
   selectFrameIndex,
   damp,
   easeInOutCubic,
+  poseDistanceDeg,
+  returnDurationMs,
+  handoffDurationMs,
   clamp,
 } from './frameData.js';
 
@@ -54,8 +57,9 @@ const TAU_MS             = 35;   // tracking smoothing τ (ms)
 const MAX_DELTA_MS       = 100;  // clamp Δt after tab sleep
 const IDLE_MS            = 2000; // inactivity before return begins
 const JITTER_PX          = 2.5;  // min displacement to count as intentional
-const RETURN_DURATION_MS = 500;  // fixed-duration return animation (ms)
-const HANDOFF_DURATION_MS = 120; // first-movement-after-return transition (ms)
+// Return/handoff durations are distance-aware (frameData.js): a far
+// sweep home takes longer than a near nudge, so velocity stays calm
+// and continuous instead of jumping at fixed-duration boundaries.
 
 // Yaw / pitch extents
 const YAW_MIN   = YAW_VALUES[0];
@@ -71,7 +75,7 @@ const MODE_RETURNING = 'returning';
 const MODE_HANDOFF   = 'handoff';
 
 // ── Component ──────────────────────────────────────────────────────────────────
-export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, prioritize }) {
+export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, prioritize, onFirstDraw }) {
   const canvasRef = useRef(null);
   const rafRef    = useRef(null);
 
@@ -106,6 +110,12 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
   // Dirty-check: last rendered frame index
   const lastIdxRef = useRef(-1);
 
+  // First successful draw (gates the preloader fade — Phase 02)
+  const firstDrawRef = useRef(false);
+
+  // Last cell we re-queued because its frame was missing/evicted
+  const lastMissingRef = useRef(-1);
+
   // Previous RAF timestamp for Δt
   const lastTsRef = useRef(null);
 
@@ -124,7 +134,7 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
     anim.startYaw   = cur.yaw;
     anim.startPitch = cur.pitch;
     anim.startTs    = null;   // set on first tick so Δt doesn't include idle wait
-    anim.duration   = RETURN_DURATION_MS;
+    anim.duration   = returnDurationMs(poseDistanceDeg(cur.yaw, cur.pitch, NEUTRAL_YAW, NEUTRAL_PITCH));
     // tgtRef isn't used in RETURNING, but keep it at neutral for consistency
     tgtRef.current = { yaw: NEUTRAL_YAW, pitch: NEUTRAL_PITCH };
   }
@@ -168,7 +178,7 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
       anim.startYaw   = curRef.current.yaw;
       anim.startPitch = curRef.current.pitch;
       anim.startTs    = null;
-      anim.duration   = HANDOFF_DURATION_MS;
+      anim.duration   = handoffDurationMs(poseDistanceDeg(curRef.current.yaw, curRef.current.pitch, clampedYaw, clampedPitch));
       tgtRef.current  = { yaw: clampedYaw, pitch: clampedPitch };
       // No idle timer restart yet; will be scheduled when HANDOFF completes
       return;
@@ -377,7 +387,17 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
       const img = getImage(idx);
       // If the target frame isn't loaded yet, keep the last valid frame displayed.
       // Do not skip — the animation clock still advances correctly.
-      if (!img) return;
+      // If it was evicted from the decoded cache, ask the loader to
+      // re-fetch that cell (once per cell) instead of hesitating there
+      // every time the pose returns to it.
+      if (!img) {
+        if (prioritize && lastMissingRef.current !== idx) {
+          lastMissingRef.current = idx;
+          const { col, row } = yawPitchToFractionalGrid(cur.yaw, cur.pitch);
+          prioritize(Math.round(col), Math.round(row), 0, 0);
+        }
+        return;
+      }
 
       // Dirty-check: only redraw when the frame actually changes.
       // We always update during animations; only suppress when truly settled.
@@ -396,6 +416,23 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
 
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      // The preloader fade is gated on this — the first frame actually
+      // painted — not merely on the loader reporting the centre frame
+      // decoded, so the overlay can never lift on an empty canvas.
+      if (!firstDrawRef.current) {
+        firstDrawRef.current = true;
+        if (onFirstDraw) onFirstDraw();
+      }
+
+      // Pose readout (technical micro-detail, bottom-right in App):
+      // direct DOM write on frame change only — no React re-render.
+      const readout = document.getElementById('pose-readout');
+      if (readout) {
+        const { col, row } = { col: idx % COLS, row: Math.floor(idx / COLS) };
+        const fmt = (v) => `${v < 0 ? '−' : '+'}${Math.abs(v).toFixed(1).padStart(4, '0')}°`;
+        readout.textContent = `YAW ${fmt(YAW_VALUES[col])} · PITCH ${fmt(PITCH_VALUES[row])} · ${String(idx).padStart(3, '0')} / 339`;
+      }
     };
 
     rafRef.current = requestAnimationFrame(draw);
@@ -406,7 +443,7 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
         rafRef.current = null;
       }
     };
-  }, [getImage, loadedSet, isCenterLoaded]);
+  }, [getImage, loadedSet, isCenterLoaded, prioritize, onFirstDraw]);
 
   return (
     <canvas
