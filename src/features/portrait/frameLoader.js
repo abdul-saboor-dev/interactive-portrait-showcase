@@ -20,12 +20,14 @@
  */
 import {
   buildStagedOrder, predictiveIndices, getFrameUrl, indexToGrid,
-  NEUTRAL_COL, NEUTRAL_ROW, gridToIndex,
 } from './frameData.js';
+import { NEUTRAL_INDEX } from './neutral.js';
 import { FrameCache } from './frameCache.js';
 import { resolveCacheBudget } from './cacheBudget.js';
 
-export const CENTER_IDX = gridToIndex(NEUTRAL_COL, NEUTRAL_ROW); // 189
+// The critical frame is the canonical neutral pose (neutral.js) —
+// pinned in the cache below and never evicted.
+export const CENTER_IDX = NEUTRAL_INDEX; // 189
 const MAX_RETRIES = 2;
 
 export async function defaultDecodeFrame(url, signal) {
