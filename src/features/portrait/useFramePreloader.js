@@ -1,104 +1,50 @@
 /**
  * useFramePreloader.js
- * Progressive frame preloader with concurrency control.
+ * Thin React adapter over FrameLoader (frameLoader.js).
  *
- * Tier 1: Center frame (idx 189) — loaded synchronously first
- * Tier 2: Remaining frames in radial order from center
- * Concurrency: max 6 parallel image loads at a time
+ * The engine owns the queue, cache, retries and predictive prioritisation;
+ * this hook only mirrors its throttled progress into React state. The
+ * baseline version re-rendered the app on every one of the 340 frame loads
+ * and read refs during render — progress now arrives at most ~7×/second,
+ * plus one immediate update when the centre frame lands.
  */
 
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { buildPreloadOrder, getFrameUrl, gridToIndex, COLS, ROWS } from './frameData.js';
-
-const CENTER_IDX = gridToIndex(9, 9); // idx 189
-const CONCURRENCY = 6;
+import { useState, useEffect, useCallback } from 'react';
+import { FrameLoader } from './frameLoader.js';
+import { COLS, ROWS } from './frameData.js';
 
 export function useFramePreloader() {
-  // images[idx] = HTMLImageElement (loaded) or undefined
-  const imagesRef = useRef(new Array(COLS * ROWS).fill(null));
-  const loadedSetRef = useRef(new Set());
-  const [loadedCount, setLoadedCount] = useState(0);
-
-  const loadedCountRef = useRef(0);
-  const queueRef = useRef([]);
-  const activeRef = useRef(0);
-
-  const processQueue = useCallback(() => {
-    while (activeRef.current < CONCURRENCY && queueRef.current.length > 0) {
-      const idx = queueRef.current.shift();
-      const { col, row } = { col: idx % COLS, row: Math.floor(idx / COLS) };
-      const img = new Image();
-      activeRef.current++;
-
-      img.onload = () => {
-        imagesRef.current[idx] = img;
-        loadedSetRef.current.add(idx);
-        loadedCountRef.current++;
-        activeRef.current--;
-        setLoadedCount(loadedCountRef.current);
-        processQueue();
-      };
-
-      img.onerror = () => {
-        // Mark as failed but continue
-        activeRef.current--;
-        processQueue();
-      };
-
-      img.src = getFrameUrl(col, row);
-    }
-  }, []);
+  const [loader] = useState(() => new FrameLoader());
+  const [progress, setProgress] = useState({
+    centerLoaded: false, criticalProgress: 0, loadedCount: 0,
+  });
 
   useEffect(() => {
-    const preloadOrder = buildPreloadOrder();
-
-    // Enqueue before the center load starts: on a warm cache the center resolves
-    // synchronously, and pumping an empty queue would strand the other 339 frames.
-    queueRef.current = preloadOrder.filter(idx => idx !== CENTER_IDX);
-
-    // Tier 1: Load center frame immediately
-    const centerImg = new Image();
-    let centerHandled = false;
-    activeRef.current++;
-
-    const onCenterSuccess = () => {
-      if (centerHandled) return;
-      centerHandled = true;
-      imagesRef.current[CENTER_IDX] = centerImg;
-      loadedSetRef.current.add(CENTER_IDX);
-      loadedCountRef.current++;
-      activeRef.current--;
-      setLoadedCount(loadedCountRef.current);
-      processQueue();
+    loader.setProgressHandler((p) => setProgress((prev) => (
+      prev.centerLoaded === p.centerLoaded &&
+      prev.criticalProgress === p.criticalProgress &&
+      prev.loadedCount === p.loadedCount ? prev : p
+    )));
+    loader.start();
+    return () => {
+      loader.setProgressHandler(null);
+      loader.destroy();
     };
+  }, [loader]);
 
-    centerImg.onload = onCenterSuccess;
-    centerImg.onerror = () => {
-      if (centerHandled) return;
-      centerHandled = true;
-      activeRef.current--;
-      processQueue();
-    };
-
-    const centerCol = CENTER_IDX % COLS;
-    const centerRow = Math.floor(CENTER_IDX / COLS);
-    centerImg.src = getFrameUrl(centerCol, centerRow);
-
-    // A warm cache can resolve before the handlers are attached.
-    if (centerImg.complete && centerImg.naturalWidth > 0) {
-      onCenterSuccess();
-    }
-  }, [processQueue]);
-
-  const getImage = useCallback((idx) => {
-    return imagesRef.current[idx] || null;
-  }, []);
+  const getImage = useCallback((idx) => loader.getImage(idx), [loader]);
+  const prioritize = useCallback(
+    (col, row, dirCol = 0, dirRow = 0) => loader.prioritize(col, row, dirCol, dirRow),
+    [loader],
+  );
 
   return {
     getImage,
-    loadedSet: loadedSetRef.current,
-    loadedCount,
+    loadedSet: loader.loadedSet,
+    loadedCount: progress.loadedCount,
     total: COLS * ROWS,
-    isCenterLoaded: loadedSetRef.current.has(CENTER_IDX),
+    isCenterLoaded: progress.centerLoaded,
+    criticalProgress: progress.criticalProgress,
+    prioritize,
   };
 }

@@ -3,10 +3,29 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#050505" />
     <meta name="author" content="Abdul Saboor" />
     <meta name="description" content="Interactive portrait that tracks your cursor across 340 pre-rendered frames, smoothed in real time on one canvas." />
     <title>Interactive Portrait | Abdul Saboor</title>
+
+    <!-- Social preview: the neutral portrait frame itself, on-brand and
+         composed from the project's own assets. -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Abdul Saboor" />
+    <meta property="og:title" content="Interactive Portrait | Abdul Saboor" />
+    <meta property="og:description" content="A photographic portrait that follows your cursor across 340 frames — smoothed in real time on a single canvas." />
+    <meta property="og:url" content="https://interactive-portrait-showcase.vercel.app/" />
+    <meta property="og:image" content="https://interactive-portrait-showcase.vercel.app/frames/Abdul-Saboor_189_9_9_yaw-1.1_pitch-1.1_px-0.8_py0.8.webp" />
+    <meta property="og:image:type" content="image/webp" />
+    <meta property="og:image:width" content="512" />
+    <meta property="og:image:height" content="512" />
+    <meta property="og:image:alt" content="Portrait of Abdul Saboor, neutral pose" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Interactive Portrait | Abdul Saboor" />
+    <meta name="twitter:description" content="A photographic portrait that follows your cursor across 340 frames." />
+    <meta name="twitter:image" content="https://interactive-portrait-showcase.vercel.app/frames/Abdul-Saboor_189_9_9_yaw-1.1_pitch-1.1_px-0.8_py0.8.webp" />
+
     <!-- Neutral portrait frame 189 (col 9 / row 9). Must match FRAME_FILENAMES[189] in src/features/portrait/frameList.generated.js -->
     <link rel="preload" as="image" href="/frames/Abdul-Saboor_189_9_9_yaw-1.1_pitch-1.1_px-0.8_py0.8.webp" type="image/webp" fetchpriority="high" />
     <style>
@@ -24,6 +43,11 @@
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#050505;color:rgba(255,255,255,.7);font-family:system-ui,sans-serif;text-align:center;padding:2rem;">
+        <p>This interactive portrait needs JavaScript.<br />It is a photographic study of Abdul Saboor across 340 poses.</p>
+      </div>
+    </noscript>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

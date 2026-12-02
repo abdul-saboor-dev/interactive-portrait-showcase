@@ -116,6 +116,87 @@ export function nearestLoadedIndex(fCol, fRow, loadedSet) {
   return bestIdx;
 }
 
+/** Chebyshev (square-ring) distance of a frame index from the neutral cell. */
+export function chebyshevFromNeutral(idx) {
+  const { col, row } = indexToGrid(idx);
+  return Math.max(Math.abs(col - NEUTRAL_COL), Math.abs(row - NEUTRAL_ROW));
+}
+
+/**
+ * Splits all 340 frames into loading stages:
+ *  critical — neutral + immediate neighbours (Chebyshev ≤ 1, 9 frames):
+ *             everything needed for the first usable portrait.
+ *  near     — Chebyshev ≤ 3 (40 frames): smooth early interaction coverage.
+ *  rest     — everything else, radial order, for background loading.
+ * Each stage is ordered nearest-first.
+ */
+export function buildStagedOrder() {
+  const radial = buildPreloadOrder();
+  const critical = [], near = [], rest = [];
+  for (const idx of radial) {
+    const d = chebyshevFromNeutral(idx);
+    if (d <= 1) critical.push(idx);
+    else if (d <= 3) near.push(idx);
+    else rest.push(idx);
+  }
+  return { critical, near, rest };
+}
+
+/**
+ * Frame indices to prioritise predictively: the target cell, its neighbours,
+ * and the cells along the pointer's movement direction from it.
+ * dirCol/dirRow are the (normalised-ish) grid-space movement direction.
+ */
+export function predictiveIndices(col, row, dirCol = 0, dirRow = 0) {
+  const out = [];
+  const seen = new Set();
+  const push = (c, r) => {
+    c = Math.round(clamp(c, 0, COLS - 1));
+    r = Math.round(clamp(r, 0, ROWS - 1));
+    const idx = gridToIndex(c, r);
+    if (!seen.has(idx)) { seen.add(idx); out.push(idx); }
+  };
+  // Steps ahead along the movement direction first (most likely needed next).
+  for (let step = 3; step >= 1; step--) push(col + dirCol * step, row + dirRow * step);
+  push(col, row);
+  for (let dc = -1; dc <= 1; dc++) for (let dr = -1; dr <= 1; dr++) push(col + dc, row + dr);
+  return out;
+}
+
+/**
+ * Hysteresis-aware frame selection.
+ * Keeps `currentIdx` while the fractional pose stays within
+ * 0.5 + hysteresis cells of its centre, so a pointer resting on a cell
+ * boundary cannot flip the portrait between two frames. Falls back to the
+ * nearest loaded frame when the current one no longer qualifies.
+ */
+export function selectFrameIndex(fCol, fRow, currentIdx, loadedSet, hysteresis = 0.18) {
+  if (currentIdx >= 0 && loadedSet.has(currentIdx)) {
+    const { col, row } = indexToGrid(currentIdx);
+    if (Math.abs(fCol - col) <= 0.5 + hysteresis && Math.abs(fRow - row) <= 0.5 + hysteresis) {
+      return currentIdx;
+    }
+  }
+  return nearestLoadedIndex(fCol, fRow, loadedSet);
+}
+
+/**
+ * Frame-rate-independent exponential damping step.
+ * tauMs is the time constant; dtMs is clamped by the caller.
+ * With reducedMotion (or tau ≤ 0) it snaps straight to the target.
+ */
+export function damp(current, target, dtMs, tauMs, reducedMotion = false) {
+  if (reducedMotion || tauMs <= 0) return target;
+  const alpha = 1 - Math.exp(-dtMs / tauMs);
+  return current + (target - current) * alpha;
+}
+
+/** Cubic ease-in-out, t ∈ [0,1] → [0,1]. */
+export function easeInOutCubic(t) {
+  const x = clamp(t, 0, 1);
+  return x < 0.5 ? 4 * x * x * x : 1 - (-2 * x + 2) ** 3 / 2;
+}
+
 /**
  * Builds the progressive preload order: center-outward BFS.
  * Center is (NEUTRAL_COL, NEUTRAL_ROW) = (9, 9).
