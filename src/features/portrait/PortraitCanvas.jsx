@@ -42,7 +42,12 @@ import {
   NEUTRAL_YAW, NEUTRAL_PITCH,
   normalizedToYawPitch,
   yawPitchToFractionalGrid,
-  nearestLoadedIndex,
+  selectFrameIndex,
+  damp,
+  easeInOutCubic,
+  poseDistanceDeg,
+  returnDurationMs,
+  handoffDurationMs,
   clamp,
 } from './frameData.js';
 
@@ -52,8 +57,9 @@ const TAU_MS             = 35;   // tracking smoothing τ (ms)
 const MAX_DELTA_MS       = 100;  // clamp Δt after tab sleep
 const IDLE_MS            = 2000; // inactivity before return begins
 const JITTER_PX          = 2.5;  // min displacement to count as intentional
-const RETURN_DURATION_MS = 500;  // fixed-duration return animation (ms)
-const HANDOFF_DURATION_MS = 120; // first-movement-after-return transition (ms)
+// Return/handoff durations are distance-aware (frameData.js): a far
+// sweep home takes longer than a near nudge, so velocity stays calm
+// and continuous instead of jumping at fixed-duration boundaries.
 
 // Yaw / pitch extents
 const YAW_MIN   = YAW_VALUES[0];
@@ -61,11 +67,7 @@ const YAW_MAX   = YAW_VALUES[COLS - 1];
 const PITCH_MIN = PITCH_VALUES[0];
 const PITCH_MAX = PITCH_VALUES[ROWS - 1];
 
-// ── Easing ────────────────────────────────────────────────────────────────────
-// Cubic ease-in-out: smooth S-curve, t ∈ [0,1] → [0,1]
-function easeInOut(t) {
-  return t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
-}
+// Easing lives in frameData.js (easeInOutCubic) so it is unit-testable.
 
 // ── Animation modes ───────────────────────────────────────────────────────────
 const MODE_TRACKING  = 'tracking';
@@ -73,7 +75,7 @@ const MODE_RETURNING = 'returning';
 const MODE_HANDOFF   = 'handoff';
 
 // ── Component ──────────────────────────────────────────────────────────────────
-export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) {
+export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, prioritize, onFirstDraw }) {
   const canvasRef = useRef(null);
   const rafRef    = useRef(null);
 
@@ -99,8 +101,20 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
   // Last pointer coords (jitter filter)
   const lastPtrRef = useRef({ x: null, y: null });
 
+  // prefers-reduced-motion: snap instead of animating (see draw loop)
+  const reducedMotionRef = useRef(false);
+
+  // Last grid cell we asked the loader to prioritise (avoids repeat calls)
+  const lastPrioRef = useRef({ col: -1, row: -1 });
+
   // Dirty-check: last rendered frame index
   const lastIdxRef = useRef(-1);
+
+  // First successful draw (gates the preloader fade — Phase 02)
+  const firstDrawRef = useRef(false);
+
+  // Last cell we re-queued because its frame was missing/evicted
+  const lastMissingRef = useRef(-1);
 
   // Previous RAF timestamp for Δt
   const lastTsRef = useRef(null);
@@ -120,7 +134,7 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
     anim.startYaw   = cur.yaw;
     anim.startPitch = cur.pitch;
     anim.startTs    = null;   // set on first tick so Δt doesn't include idle wait
-    anim.duration   = RETURN_DURATION_MS;
+    anim.duration   = returnDurationMs(poseDistanceDeg(cur.yaw, cur.pitch, NEUTRAL_YAW, NEUTRAL_PITCH));
     // tgtRef isn't used in RETURNING, but keep it at neutral for consistency
     tgtRef.current = { yaw: NEUTRAL_YAW, pitch: NEUTRAL_PITCH };
   }
@@ -164,7 +178,7 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
       anim.startYaw   = curRef.current.yaw;
       anim.startPitch = curRef.current.pitch;
       anim.startTs    = null;
-      anim.duration   = HANDOFF_DURATION_MS;
+      anim.duration   = handoffDurationMs(poseDistanceDeg(curRef.current.yaw, curRef.current.pitch, clampedYaw, clampedPitch));
       tgtRef.current  = { yaw: clampedYaw, pitch: clampedPitch };
       // No idle timer restart yet; will be scheduled when HANDOFF completes
       return;
@@ -179,25 +193,57 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
     // MODE_TRACKING — normal fast tracking
     tgtRef.current = { yaw: clampedYaw, pitch: clampedPitch };
     scheduleIdleReset();
+
+    // Predictive loading: when the target cell changes, pull the frames
+    // around it — and ahead of the movement direction — to the queue front.
+    if (prioritize) {
+      const { col: fCol, row: fRow } = yawPitchToFractionalGrid(clampedYaw, clampedPitch);
+      const tc = Math.round(fCol), tr = Math.round(fRow);
+      const last = lastPrioRef.current;
+      if (tc !== last.col || tr !== last.row) {
+        const dirC = Math.sign(tc - last.col), dirR = Math.sign(tr - last.row);
+        lastPrioRef.current = { col: tc, row: tr };
+        prioritize(tc, tr, dirC, dirR);
+      }
+    }
   }
 
   // ── Event listeners ────────────────────────────────────────────────────────
   useEffect(() => {
+    // Pointer Events unify mouse / touch / pen — the old separate
+    // touchmove listener duplicated every touch move. The stage sets
+    // touch-action: none (the page has no scrollable content), so touch
+    // drags track the portrait without fighting browser gestures.
     const onPointerMove = (e) => handlePointer(e.clientX, e.clientY);
-    const onTouchMove   = (e) => {
-      if (e.touches.length > 0)
-        handlePointer(e.touches[0].clientX, e.touches[0].clientY);
+
+    // Pointer left the window or the window lost focus: return to neutral
+    // sooner than the generic idle timeout.
+    const beginReturnSoon = () => {
+      clearIdleTimer();
+      if (animRef.current.mode === MODE_TRACKING) {
+        idleTimerRef.current = setTimeout(beginReturn, 600);
+      }
     };
+    const onPointerOut = (e) => { if (!e.relatedTarget) beginReturnSoon(); };
+    const onBlur = () => beginReturnSoon();
+
+    const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const applyMotionPref = () => { reducedMotionRef.current = motionQuery.matches; };
+    applyMotionPref();
+    motionQuery.addEventListener?.('change', applyMotionPref);
 
     window.addEventListener('pointermove', onPointerMove, { passive: true });
-    window.addEventListener('touchmove',   onTouchMove,   { passive: true });
+    document.documentElement.addEventListener('pointerout', onPointerOut);
+    window.addEventListener('blur', onBlur);
 
     // Start 2-second countdown immediately on mount
     scheduleIdleReset();
 
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('touchmove',   onTouchMove);
+      document.documentElement.removeEventListener('pointerout', onPointerOut);
+      window.removeEventListener('blur', onBlur);
+      motionQuery.removeEventListener?.('change', applyMotionPref);
       clearIdleTimer();
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -211,7 +257,10 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
 
     // The portrait is kept square; use the measured rendered CSS dimension
     const cssSize = Math.round(Math.min(rect.width, rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // Adaptive DPR cap: full 2× on ordinary sizes, 1.5× for very large
+    // canvases where the extra fill cost buys no visible sharpness.
+    const dprCap = cssSize > 1000 ? 1.5 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
     const targetSize = Math.max(1, Math.round(cssSize * dpr));
 
     if (canvas.width !== targetSize || canvas.height !== targetSize) {
@@ -244,11 +293,8 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
       resizeObserver.observe(canvas);
     }
 
-    window.addEventListener('resize', updateCanvasSize);
-
     return () => {
       if (resizeObserver) resizeObserver.disconnect();
-      window.removeEventListener('resize', updateCanvasSize);
     };
   }, [updateCanvasSize]);
 
@@ -262,8 +308,17 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
       ctx.imageSmoothingQuality = 'high';
     }
 
+    let hidden = document.hidden;
+    const onVisibility = () => {
+      hidden = document.hidden;
+      // Reset the clock so resuming doesn't apply a huge clamped Δt jump.
+      lastTsRef.current = null;
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
     const draw = (ts) => {
       rafRef.current = requestAnimationFrame(draw);
+      if (hidden) { lastTsRef.current = ts; return; }
 
       if (!isCenterLoaded && loadedSet.size === 0) {
         lastTsRef.current = ts;
@@ -286,8 +341,8 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
         if (anim.startTs === null) anim.startTs = ts;
 
         const elapsed = ts - anim.startTs;
-        const t = Math.min(elapsed / anim.duration, 1);
-        const e = easeInOut(t);
+        const t = reducedMotionRef.current ? 1 : Math.min(elapsed / anim.duration, 1);
+        const e = easeInOutCubic(t);
 
         if (anim.mode === MODE_RETURNING) {
           cur.yaw   = anim.startYaw   + (NEUTRAL_YAW   - anim.startYaw)   * e;
@@ -317,20 +372,32 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
 
       } else {
         // MODE_TRACKING — frame-rate-independent exponential smoothing
-        const alpha = 1 - Math.exp(-deltaMs / TAU_MS);
-        cur.yaw   += (tgt.yaw   - cur.yaw)   * alpha;
-        cur.pitch += (tgt.pitch - cur.pitch) * alpha;
+        // (shared damp(); snaps instantly under prefers-reduced-motion)
+        cur.yaw   = damp(cur.yaw,   tgt.yaw,   deltaMs, TAU_MS, reducedMotionRef.current);
+        cur.pitch = damp(cur.pitch, tgt.pitch, deltaMs, TAU_MS, reducedMotionRef.current);
       }
 
       // ── Frame selection ──────────────────────────────────────────────────────
       const { col: fCol, row: fRow } = yawPitchToFractionalGrid(cur.yaw, cur.pitch);
-      const idx = nearestLoadedIndex(fCol, fRow, loadedSet);
+      // Hysteresis: keep the displayed frame until the pose clearly leaves
+      // its cell, so boundary-hover can't oscillate between two frames.
+      const idx = selectFrameIndex(fCol, fRow, lastIdxRef.current, loadedSet);
       if (idx < 0) return;
 
       const img = getImage(idx);
       // If the target frame isn't loaded yet, keep the last valid frame displayed.
       // Do not skip — the animation clock still advances correctly.
-      if (!img) return;
+      // If it was evicted from the decoded cache, ask the loader to
+      // re-fetch that cell (once per cell) instead of hesitating there
+      // every time the pose returns to it.
+      if (!img) {
+        if (prioritize && lastMissingRef.current !== idx) {
+          lastMissingRef.current = idx;
+          const { col, row } = yawPitchToFractionalGrid(cur.yaw, cur.pitch);
+          prioritize(Math.round(col), Math.round(row), 0, 0);
+        }
+        return;
+      }
 
       // Dirty-check: only redraw when the frame actually changes.
       // We always update during animations; only suppress when truly settled.
@@ -349,16 +416,34 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
 
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      // The preloader fade is gated on this — the first frame actually
+      // painted — not merely on the loader reporting the centre frame
+      // decoded, so the overlay can never lift on an empty canvas.
+      if (!firstDrawRef.current) {
+        firstDrawRef.current = true;
+        if (onFirstDraw) onFirstDraw();
+      }
+
+      // Pose readout (technical micro-detail, bottom-right in App):
+      // direct DOM write on frame change only — no React re-render.
+      const readout = document.getElementById('pose-readout');
+      if (readout) {
+        const { col, row } = { col: idx % COLS, row: Math.floor(idx / COLS) };
+        const fmt = (v) => `${v < 0 ? '−' : '+'}${Math.abs(v).toFixed(1).padStart(4, '0')}°`;
+        readout.textContent = `YAW ${fmt(YAW_VALUES[col])} · PITCH ${fmt(PITCH_VALUES[row])} · FRAME ${idx + 1} / 340`;
+      }
     };
 
     rafRef.current = requestAnimationFrame(draw);
     return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
     };
-  }, [getImage, loadedSet, isCenterLoaded]);
+  }, [getImage, loadedSet, isCenterLoaded, prioritize, onFirstDraw]);
 
   return (
     <canvas
@@ -367,7 +452,12 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded }) 
       height={FRAME_SIZE}
       className="portrait-canvas"
       onContextMenu={(e) => e.preventDefault()}
-      aria-label="Interactive portrait — move your cursor to change the viewing angle"
-    />
+      role="img"
+      aria-label="Interactive portrait of Abdul Saboor. Moving your cursor, or dragging on touch screens, changes the direction of his gaze and head pose across 340 photographic frames."
+    >
+      Portrait of Abdul Saboor. This interactive artwork needs JavaScript and
+      canvas; the portrait itself is a photographic head-and-shoulders study
+      against a near-black background.
+    </canvas>
   );
 }
