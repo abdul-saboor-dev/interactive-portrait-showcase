@@ -20,12 +20,17 @@
  *
  * ── Coordinate mapping ───────────────────────────────────────────────────────
  *   Pointer events are captured on window (full viewport interactive).
- *   Normalisation is relative to the VIEWPORT (not the canvas rect —
- *   the mobile stage can be wider than the screen, and a screen-edge
- *   touch must still reach the extreme pose):
- *     nx ∈ [-1,1]: screen left  → yaw -20°,    screen right  → yaw +20°
- *     ny ∈ [-1,1]: screen top   → pitch -20°,   screen bottom → pitch +13.7°
- *   Pointer outside the viewport is clamped.
+ *   Normalisation is relative to a stage-centred window of
+ *   min(stage, viewport) per axis (normalizePointerToStage):
+ *   the original canvas-relative gain when the stage is fully visible
+ *   (desktop), and screen-edge = extreme pose when the stage overflows
+ *   the screen (portrait phones, where the stage can be wider than
+ *   the screen). The final refinement's full-viewport normalisation
+ *   had cut desktop pointer gain by ~1.85× at 1920×1080 — a major
+ *   contributor to the "slow" feel Pink reported (performance-recovery).
+ *     nx ∈ [-1,1]: window left  → yaw -20°,    window right → yaw +20°
+ *     ny ∈ [-1,1]: window top   → pitch -20°,  window bottom → pitch +13.7°
+ *   Pointer outside the window is clamped.
  *
  * ── Touch model ──────────────────────────────────────────────────────────────
  *   Unified Pointer Events: pointerdown starts a drag immediately,
@@ -57,7 +62,7 @@ import {
   COLS, ROWS,
   YAW_VALUES, PITCH_VALUES,
   normalizedToYawPitch,
-  normalizePointerToViewport,
+  normalizePointerToStage,
   yawPitchToFractionalGrid,
   selectFrameIndex,
   damp,
@@ -207,9 +212,18 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
     }
     lastPtrRef.current = { x: clientX, y: clientY };
 
-    // Normalise to the viewport (see header: stage may exceed screen width)
-    const { nx, ny } = normalizePointerToViewport(
-      clientX, clientY, window.innerWidth, window.innerHeight,
+    // Normalise against the stage (see header + frameData.js
+    // normalizePointerToStage): stage-centred window of
+    // min(stage, viewport) per axis — original canvas-relative gain
+    // on desktop, full-range reach on overflowing portrait stages.
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    const { nx, ny } = normalizePointerToStage(
+      clientX, clientY,
+      { cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2, width: rect.width, height: rect.height },
+      window.innerWidth, window.innerHeight,
     );
     const { yaw, pitch } = normalizedToYawPitch(nx, ny);
     const clampedYaw   = clamp(yaw,   YAW_MIN,   YAW_MAX);

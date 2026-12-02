@@ -113,6 +113,38 @@ export function normalizePointerToViewport(clientX, clientY, viewportW, viewport
 }
 
 /**
+ * Performance-recovery pointer normalisation.
+ *
+ * The final refinement normalised against the full VIEWPORT. On a wide
+ * desktop that silently cut pointer sensitivity: the stage is a
+ * centred square of side min(96vh, 100vw) — at 1920×1080 that's
+ * ≈1037 px — so yaw gain fell from the original's 40° per 1037 px of
+ * pointer travel to 40° per 1920 px (≈1.85× more travel for the same
+ * pose), which reads as lag/slowness even though the animation maths
+ * never changed. The original normalised against the canvas rect.
+ *
+ * This hybrid restores the original gain wherever the stage is fully
+ * visible, while keeping the phone fix: the mapping window is centred
+ * on the STAGE centre, and its size is min(stage, viewport) per axis.
+ * When the stage overflows the viewport (portrait phones, stage wider
+ * than the screen), the window is the viewport, so a screen-edge touch
+ * still reaches the extreme pose. When the stage is inside the
+ * viewport (desktop), the window is the stage — the original mapping.
+ *
+ * rect: { cx, cy, width, height } — stage centre + size in client px.
+ */
+export function normalizePointerToStage(clientX, clientY, rect, viewportW, viewportH) {
+  if (!rect || !viewportW || !viewportH) return { nx: 0, ny: 0 };
+  const mapW = Math.min(rect.width, viewportW);
+  const mapH = Math.min(rect.height, viewportH);
+  if (!mapW || !mapH) return { nx: 0, ny: 0 };
+  return {
+    nx: clamp(((clientX - rect.cx) / mapW) * 2, -1, 1),
+    ny: clamp(((clientY - rect.cy) / mapH) * 2, -1, 1),
+  };
+}
+
+/**
  * Finds the nearest loaded frame for a given fractional (col, row).
  * Fast path: if the rounded integer cell is already loaded, return it directly.
  * Fallback: linear scan over the loaded set (bounded by 340 frames).
@@ -182,13 +214,26 @@ export function predictiveIndices(col, row, dirCol = 0, dirRow = 0) {
 }
 
 /**
- * Hysteresis-aware frame selection.
- * Keeps `currentIdx` while the fractional pose stays within
- * 0.5 + hysteresis cells of its centre, so a pointer resting on a cell
- * boundary cannot flip the portrait between two frames. Falls back to the
- * nearest loaded frame when the current one no longer qualifies.
+ * Frame selection.
+ *
+ * Performance-recovery (2026-12-02): the default hysteresis is now 0 —
+ * plain nearest-cell selection, exactly as the original implementation
+ * behaved. The 0.18-cell hysteresis added in Phase 01 was measured
+ * (deterministic harness driving this function) to be a regression:
+ * it held the displayed frame until the pose was 0.68 cells from its
+ * centre, which (a) left the portrait resting a full cell away from
+ * the pointer's actual cell whenever the target landed in the sticky
+ * band (step-input test: target cell never reached), and (b) delayed
+ * every frame change during motion, bunching the cadence. With a
+ * static target the damped pose converges monotonically and crosses
+ * each boundary exactly once, hysteresis or not; hysteresis only
+ * trades lag against flips for oscillating targets, and Pink's
+ * hands-on verdict on the original (no hysteresis) was that it felt
+ * smoother. Boundary stability comes from the τ-damped pose itself
+ * plus the pointer jitter filter. The parameter is retained for
+ * experiments/tests; production uses the default 0.
  */
-export function selectFrameIndex(fCol, fRow, currentIdx, loadedSet, hysteresis = 0.18) {
+export function selectFrameIndex(fCol, fRow, currentIdx, loadedSet, hysteresis = 0) {
   if (currentIdx >= 0 && loadedSet.has(currentIdx)) {
     const { col, row } = indexToGrid(currentIdx);
     if (Math.abs(fCol - col) <= 0.5 + hysteresis && Math.abs(fRow - row) <= 0.5 + hysteresis) {
@@ -215,19 +260,26 @@ export function poseDistanceDeg(aYaw, aPitch, bYaw, bPitch) {
 }
 
 /**
- * Distance-aware transition durations (Phase 02).
- * Phase 01 used fixed 500 ms returns / 120 ms handoffs regardless of
- * distance: a 2° nudge and a 28° sweep took the same time, so the far
- * return felt rushed and the near handoff felt sluggish — a visible
- * velocity discontinuity at both ends. Duration now scales with the
- * angular distance, clamped to a calm range.
+ * Distance-aware transition durations (Phase 02, retuned in the
+ * performance-recovery pass).
+ * Phase 01 used fixed 500 ms returns / 120 ms handoffs. Phase 02 scaled
+ * duration with distance but clamped to 280–850 ms / 90–260 ms — in
+ * Pink's hands-on testing of the final preview that read as SLOW:
+ * a mid-return re-engagement took ~200 ms to reach the new target
+ * cell in the motion harness, and far returns lingered up to 850 ms.
+ * The clamps are tightened so a full-range return is ≈ the original
+ * 500 ms and a handoff is ≈ the original 120 ms at typical distances,
+ * while short nudges home stay proportionally quicker (no velocity
+ * discontinuity at either end). Harness: mid-return re-engagement
+ * latency 200 ms → 117 ms with these clamps (see
+ * PERFORMANCE_RECOVERY_REPORT.md).
  */
 export function returnDurationMs(distanceDeg) {
-  return clamp(280 + distanceDeg * 14, 280, 850);
+  return clamp(240 + distanceDeg * 10, 240, 560);
 }
 
 export function handoffDurationMs(distanceDeg) {
-  return clamp(90 + distanceDeg * 6, 90, 260);
+  return clamp(80 + distanceDeg * 4, 80, 150);
 }
 
 /** Cubic ease-in-out, t ∈ [0,1] → [0,1]. */

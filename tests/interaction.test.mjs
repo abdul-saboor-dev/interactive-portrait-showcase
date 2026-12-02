@@ -1,13 +1,17 @@
 /**
- * interaction.test.mjs — viewport pointer normalisation and the
+ * interaction.test.mjs — pointer normalisation and the
  * interrupted-recovery contract at unit level.
  *
- * Touch/mouse both flow through normalizePointerToViewport: a touch
- * at the screen edge must reach the extreme pose even when the stage
- * is wider than the screen (portrait art direction). Recovery
- * interruption is simulated with the production damp/select code:
- * redirecting mid-return must continue from the displayed pose with
- * no positional jump and no neighbour-skipping.
+ * Touch/mouse both flow through normalizePointerToStage
+ * (performance-recovery): a stage-centred window of
+ * min(stage, viewport) per axis — a touch at the screen edge reaches
+ * the extreme pose even when the stage is wider than the screen
+ * (portrait art direction), and desktop gain matches the original
+ * canvas-relative mapping. normalizePointerToViewport is retained as
+ * a utility and still covered below. Recovery interruption is
+ * simulated with the production damp/select code: redirecting
+ * mid-return must continue from the displayed pose with no
+ * positional jump and no neighbour-skipping.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -69,7 +73,10 @@ test('interrupted recovery: HANDOFF redirect is continuous, monotonic, no snap b
   // dist × 3 × (dt/duration). A snap would blow far past it.
   const peakBound = dist * 3 * (16.7 / duration) * 1.1;
   assert.ok(maxStepDeg <= peakBound, `largest per-frame step ${maxStepDeg.toFixed(2)}° exceeds eased peak bound ${peakBound.toFixed(2)}°`);
-  assert.ok(maxStepDeg < 7, `largest per-frame pose step ${maxStepDeg.toFixed(2)}° — eased, no snap`);
+  // (The old absolute <7° cap encoded Phase 02's 260 ms handoff
+  // maximum; the performance-recovery clamp is 150 ms, so a full-range
+  // handoff's legitimate eased peak step is larger — the relative
+  // peakBound above is the snap detector that matters.)
   // No A-B-A oscillation in the visited frame sequence.
   for (let i = 2; i < visited.length; i++) {
     assert.notEqual(visited[i], visited[i - 2], `oscillation at ${visited[i - 2]}→${visited[i - 1]}→${visited[i]}`);

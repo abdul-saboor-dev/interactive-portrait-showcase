@@ -56,16 +56,27 @@ test('nearest loaded falls back when the exact frame is missing', () => {
   assert.equal(nearestLoadedIndex(9, 9, new Set()), -1);
 });
 
-test('hysteresis keeps the current frame inside its widened cell', () => {
+test('frame selection defaults to plain nearest-cell (performance-recovery)', () => {
+  // The production default hysteresis is 0: the displayed frame is
+  // always the nearest loaded cell, so the portrait can never rest a
+  // cell away from where the pointer points (the Phase 01 0.18
+  // hysteresis did exactly that — see PERFORMANCE_RECOVERY_REPORT.md).
   const loaded = allLoaded();
   const current = gridToIndex(9, 9);
-  // 0.6 cells away would round to a neighbour, but is within 0.5 + 0.18.
-  assert.equal(selectFrameIndex(9.6, 9, current, loaded), current);
-  // 0.8 cells away is a genuine move.
-  assert.notEqual(selectFrameIndex(9.8, 9, current, loaded), current);
+  assert.equal(selectFrameIndex(9.6, 9, current, loaded), gridToIndex(10, 9));
+  assert.equal(selectFrameIndex(9.4, 9, current, loaded), current);
   // Current frame missing → nearest fallback still works.
   loaded.delete(current);
   assert.notEqual(selectFrameIndex(9.1, 9, current, loaded), current);
+});
+
+test('explicit hysteresis still widens the current cell when requested', () => {
+  // The mechanism remains available for experiments; production does
+  // not use it (default 0 above).
+  const loaded = allLoaded();
+  const current = gridToIndex(9, 9);
+  assert.equal(selectFrameIndex(9.6, 9, current, loaded, 0.18), current);
+  assert.notEqual(selectFrameIndex(9.8, 9, current, loaded, 0.18), current);
 });
 
 test('preload order covers every frame exactly once, centre first', () => {

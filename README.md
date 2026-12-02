@@ -45,15 +45,22 @@ correction exists anywhere in the renderer.
   the return timers, or the tab becoming visible — zero per-frame work
   while resting. It pauses on hidden tabs and resumes without a time jump.
 - Time-based exponential damping (τ = 35 ms) in `TRACKING`; a three-state
-  machine adds `RETURNING` (distance-aware ease home, 280–850 ms) and
-  `HANDOFF` (90–260 ms when the visitor re-engages mid-return) —
+  machine adds `RETURNING` (distance-aware ease home, 240–560 ms) and
+  `HANDOFF` (80–150 ms when the visitor re-engages mid-return) —
   transitions never reset the current pose, so there are no jumps, no
   overshoot and no restart of a recovery already in flight.
-- **Hysteresis frame selection:** the displayed frame is kept until the
-  pose moves 0.5 + 0.18 cells away, so resting on a cell boundary cannot
-  oscillate between two frames. No crossfading (it ghosts facial features).
-- Pointer normalisation is **viewport-relative**: a screen-edge pointer
-  always reaches the extreme pose, whatever the stage size.
+- **Nearest-cell frame selection** (no hysteresis): the displayed frame
+  is always the pose's nearest cell. A 0.18-cell hysteresis shipped in
+  an earlier refinement and was removed by the performance-recovery
+  pass after Pink's hands-on testing and motion-harness measurements
+  showed it made the portrait rest a cell off-target and delayed every
+  frame change (see `PERFORMANCE_RECOVERY_REPORT.md` in the project
+  notes). Boundary stability comes from the damped pose itself.
+  No crossfading (it ghosts facial features).
+- Pointer normalisation is **stage-relative**: a stage-centred window
+  of min(stage, viewport) per axis — the original canvas-relative gain
+  on desktop, and a screen-edge pointer still reaches the extreme pose
+  on portrait phones where the stage overflows the screen.
 - `prefers-reduced-motion`: damping and eased returns snap instantly and
   CSS transitions are removed — the portrait still responds, without
   animated motion.
@@ -94,13 +101,17 @@ Nothing waits for all 340 frames:
   and the frames ahead of the movement direction to the front.
 - Deduplication, bounded retries (2, with backoff), adaptive concurrency
   (2 on Save-Data / slow-2g, otherwise 6), abort on unmount.
-- Decoded frames live in a bounded LRU cache with a device-tiered budget
-  (40 / 72 / 120 / 168 MiB — constrained, mobile, standard, spacious;
-  `cacheBudget.js`), the canonical neutral pinned, and the on-screen
-  pose neighbourhood protected from eviction; evicted `ImageBitmap`s
-  are `close()`d. A decoded frame is ~1 MiB, so an unbounded cache
-  could pin ~340 MiB — the budget keeps memory flat, and downloaded
-  (compressed) and decoded assets are managed separately.
+- Decoded frames live in an LRU cache with a device-tiered budget
+  (`cacheBudget.js`): constrained devices (Save-Data / 2g / ≤2 GB RAM)
+  keep 40 frames, touch-first/lower-RAM devices 120, and capable
+  devices keep **all 340 frames resident** — the original
+  implementation's behaviour, restored by the performance-recovery
+  pass after the bounded budgets were measured to thrash (over a
+  60 s session the 120-frame budget evicted 1,245 frames and
+  re-decoded 1,025). The canonical neutral is pinned and the ±2-cell
+  pose neighbourhood is protected from eviction on the bounded tiers;
+  evicted `ImageBitmap`s are `close()`d. Downloaded (compressed) and
+  decoded assets are managed separately.
 - A frame that fails permanently is skipped: the renderer falls back to
   the nearest loaded frame instead of breaking.
 

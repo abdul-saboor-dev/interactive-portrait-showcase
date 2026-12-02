@@ -23,12 +23,24 @@ test('budget tiers: constrained / mobile / standard / spacious', () => {
   assert.equal(resolveCacheBudget({ deviceMemory: 16, coarsePointer: true }).tier, 'mobile');
 });
 
-test('budget is expressed in decoded MiB and always below Phase 01 fixed 180', () => {
-  for (const env of [{ saveData: true }, { coarsePointer: true }, {}, { deviceMemory: 16 }]) {
+test('budget is expressed in decoded MiB; capable devices keep all 340 frames', () => {
+  // Performance-recovery: memory is the LAST priority on capable
+  // hardware. The bounded 120/168 budgets thrashed (harness: 1,245
+  // evictions / 1,025 re-decodes in a 60 s session at 120). Standard
+  // and spacious now hold the full frame set — the original
+  // implementation's effective behaviour; bounded budgets remain only
+  // for constrained signals and touch-first/lower-RAM devices.
+  const byEnv = [
+    [{ saveData: true }, 40],
+    [{ coarsePointer: true }, 120],
+    [{ deviceMemory: 4 }, 120],
+    [{}, 340],
+    [{ deviceMemory: 16 }, 340],
+  ];
+  for (const [env, entries] of byEnv) {
     const b = resolveCacheBudget(env);
+    assert.equal(b.maxEntries, entries, `${b.tier} tier`);
     assert.equal(b.budgetMiB, b.maxEntries * DECODED_MIB_PER_FRAME);
-    assert.ok(b.maxEntries < 180, `${b.tier} should be < 180`);
-    assert.ok(b.maxEntries >= 40);
   }
 });
 
@@ -82,10 +94,14 @@ test('prolonged interaction: cache stays bounded under a moving protected pose',
 
 // ── Distance-aware durations ─────────────────────────────────────────
 test('return/handoff durations scale with distance and stay clamped', () => {
+  // Performance-recovery clamps: a full-range return ≈ the original
+  // fixed 500 ms, a handoff ≈ the original 120 ms at typical
+  // distances (Phase 02's 850/260 ms maxima read as slow in Pink's
+  // hands-on testing).
   assert.ok(returnDurationMs(2) < returnDurationMs(20));
-  assert.ok(returnDurationMs(0) >= 280 && returnDurationMs(100) <= 850);
+  assert.ok(returnDurationMs(0) >= 240 && returnDurationMs(100) <= 560);
   assert.ok(handoffDurationMs(2) < handoffDurationMs(20));
-  assert.ok(handoffDurationMs(0) >= 90 && handoffDurationMs(100) <= 260);
+  assert.ok(handoffDurationMs(0) >= 80 && handoffDurationMs(100) <= 150);
   assert.equal(poseDistanceDeg(0, 0, 3, 4), 5);
 });
 
@@ -107,13 +123,36 @@ function simulate(traceYawPitch, dtMs = 16.7) {
   return seq;
 }
 
-test('boundary jitter: oscillating target across a cell edge does not flip frames', () => {
-  // Fractional col boundary between col 9 and 10 sits at yaw ≈ 0°.
-  // Jitter ±0.15° around it for 120 frames (~2 s).
-  const trace = Array.from({ length: 120 }, (_, i) => ({ yaw: i % 2 ? 0.15 : -0.15, pitch: -1.1 }));
+test('boundary hover: slow oscillation across a cell edge tracks without A-B-A flips', () => {
+  // REPLACED in the performance-recovery pass. The old test drove a
+  // 30 Hz square-wave target (±0.15° alternating every tick) — an
+  // input that cannot occur through the app itself (the pointer
+  // jitter filter blocks sub-2.5px updates, and no hand or sensor
+  // alternates at tick rate) — and the 0.18 hysteresis that satisfied
+  // it caused the sticky-lag regression Pink reported. The realistic
+  // case is a slow hover drifting across a boundary (6 Hz sine,
+  // ±0.32° ≈ ±0.15 cells, the motion-harness trace): the frame SHOULD
+  // follow genuine movement, but never oscillate A-B-A at tick level.
+  const trace = Array.from({ length: 240 }, (_, i) => ({
+    yaw: Math.sin((i / 240) * Math.PI * 2 * 6) * 0.32, pitch: -1.1,
+  }));
   const seq = simulate(trace);
-  const flips = seq.filter((v, i) => i > 0 && v !== seq[i - 1]).length;
-  assert.ok(flips <= 1, `expected ≤1 flip under boundary jitter, got ${flips}`);
+  let aba = 0;
+  for (let i = 2; i < seq.length; i++) if (seq[i] === seq[i - 2] && seq[i] !== seq[i - 1]) aba++;
+  assert.equal(aba, 0, 'no tick-level A-B-A oscillation during boundary hover');
+});
+
+test('static target near a boundary: pose settles on the nearest frame and stays', () => {
+  // With a constant target the damped pose converges monotonically —
+  // it crosses each boundary at most once, hysteresis or not. The
+  // resting frame must be the target's true nearest cell.
+  const trace = Array.from({ length: 180 }, () => ({ yaw: 0.4, pitch: -1.1 }));
+  const seq = simulate(trace);
+  const last = seq[seq.length - 1];
+  const tail = seq.slice(-30);
+  assert.ok(tail.every((v) => v === last), 'resting frame is stable');
+  const { col, row } = yawPitchToFractionalGrid(0.4, -1.1);
+  assert.equal(last, gridToIndex(Math.round(col), Math.round(row)), 'resting frame is the nearest cell');
 });
 
 test('circular trace: no A-B-A oscillation in the frame sequence', () => {

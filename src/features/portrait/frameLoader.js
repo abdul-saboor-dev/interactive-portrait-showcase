@@ -19,7 +19,8 @@
  * back to <img> + decode().
  */
 import {
-  buildStagedOrder, predictiveIndices, getFrameUrl, indexToGrid,
+  buildStagedOrder, predictiveIndices, getFrameUrl, indexToGrid, gridToIndex,
+  COLS, ROWS,
 } from './frameData.js';
 import { NEUTRAL_INDEX } from './neutral.js';
 import { FrameCache } from './frameCache.js';
@@ -66,7 +67,8 @@ export class FrameLoader {
     this.retryDelayMs = retryDelayMs;
     // Device-aware decoded budget (cacheBudget.js): an explicit
     // cacheSize still wins (tests, tuning), otherwise the tier for
-    // this device decides — 40 MiB constrained … 168 MiB spacious.
+    // this device decides — 40 MiB constrained, 120 mobile, and all
+    // 340 frames resident on capable (standard/spacious) devices.
     this.cacheBudget = cacheBudget ?? resolveCacheBudget();
     // When a decoded frame is evicted it must also leave loadedSet,
     // or frame selection would keep targeting a frame getImage()
@@ -190,7 +192,19 @@ export class FrameLoader {
   prioritize(col, row, dirCol = 0, dirRow = 0) {
     if (this.destroyed) return;
     const around = predictiveIndices(col, row, dirCol, dirRow);
-    this.cache.setProtected(around);
+    // Eviction protection covers the whole ±2-cell neighbourhood of
+    // the current pose (performance-recovery: eviction must never
+    // force a re-decode anywhere the eye can travel in one gesture),
+    // not only the ±1 predictive ring.
+    const protectedSet = new Set(around);
+    for (let dc = -2; dc <= 2; dc++) {
+      for (let dr = -2; dr <= 2; dr++) {
+        const c = col + dc, r = row + dr;
+        if (c < 0 || r < 0 || c >= COLS || r >= ROWS) continue;
+        protectedSet.add(gridToIndex(c, r));
+      }
+    }
+    this.cache.setProtected([...protectedSet]);
     const wanted = around.filter(
       (idx) => !this.loadedSet.has(idx) && !this.inFlight.has(idx),
     );
