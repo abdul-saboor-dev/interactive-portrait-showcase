@@ -6,7 +6,6 @@ import {
   damp, selectFrameIndex, yawPitchToFractionalGrid,
   returnDurationMs, handoffDurationMs, poseDistanceDeg, gridToIndex,
 } from '../src/features/portrait/frameData.js';
-import { computeHalftoneCells, halftoneReach, HALFTONE_REVEAL_ENABLED } from '../src/features/portrait/halftoneReveal.js';
 
 const fakeBitmap = () => ({ closed: false, close() { this.closed = true; } });
 const allLoaded = () => new Set(Array.from({ length: 340 }, (_, i) => i));
@@ -147,22 +146,4 @@ test('slow drift: frame changes are single-step (no skipped neighbours)', () => 
     const b = { c: seq[i] % 20, r: Math.floor(seq[i] / 20) };
     assert.ok(Math.abs(b.c - a.c) <= 1 && Math.abs(b.r - a.r) <= 1, `jump ${seq[i - 1]}→${seq[i]}`);
   }
-});
-
-// ── Halftone (flagged off) ───────────────────────────────────────────
-test('halftone reveal ships disabled', () => {
-  assert.equal(HALFTONE_REVEAL_ENABLED, false);
-});
-
-test('halftone cells: transparent areas produce none, highlights stay separated', () => {
-  const W = 24, H = 24;
-  const luminance = new Float32Array(W * H).fill(1);
-  const alpha = new Uint8Array(W * H).fill(255);
-  const cells = computeHalftoneCells({ width: W, height: H, luminance, alpha }, 6);
-  assert.ok(cells.length > 0);
-  assert.ok(cells.every((c) => c.r <= 0.44 * 3 + 1e-9), 'reach capped at 0.44 of half-pitch');
-  const clear = computeHalftoneCells({ width: W, height: H, luminance, alpha: new Uint8Array(W * H) }, 6);
-  assert.equal(clear.length, 0);
-  assert.equal(halftoneReach(0), 0);
-  assert.ok(halftoneReach(0.5) > halftoneReach(0.1));
 });

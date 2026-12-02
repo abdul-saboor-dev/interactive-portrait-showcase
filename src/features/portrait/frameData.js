@@ -9,7 +9,9 @@
  *   row 16 → pitch +13.7° (head tilted down)
  *   idx = row * 20 + col  (0–339)
  *
- * Neutral pose: col 9 (yaw -1.1°), row 9 (pitch -1.1°) — closest to 0°/0°.
+ * Neutral pose: col 9 (yaw -1.1°), row 9 (pitch -1.1°) — closest to 0°/0°
+ * AND verified as the true front-facing photograph by symmetry analysis
+ * (see neutral.js, the authoritative canonical-neutral definition).
  */
 
 import { FRAME_FILENAMES } from './frameList.generated.js';
@@ -92,6 +94,22 @@ export function normalizedToYawPitch(nx, ny) {
 /** Clamps a value to [min, max] */
 export function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
+}
+
+/**
+ * Normalises a pointer position against the VIEWPORT (not the canvas
+ * rect). The stage may be wider than the screen in the mobile art
+ * direction (stage sized from viewport height), so canvas-relative
+ * normalisation would silently shrink the reachable yaw range on
+ * phones — a screen-edge touch must always mean the extreme pose.
+ * Returns { nx, ny } ∈ [-1, 1]².
+ */
+export function normalizePointerToViewport(clientX, clientY, viewportW, viewportH) {
+  if (!viewportW || !viewportH) return { nx: 0, ny: 0 };
+  return {
+    nx: clamp((clientX / viewportW) * 2 - 1, -1, 1),
+    ny: clamp((clientY / viewportH) * 2 - 1, -1, 1),
+  };
 }
 
 /**
