@@ -20,10 +20,27 @@
  *
  * ── Coordinate mapping ───────────────────────────────────────────────────────
  *   Pointer events are captured on window (full viewport interactive).
- *   Normalisation is relative to the canvas bounding rect:
- *     nx ∈ [-1,1]: canvas left  → yaw -20°,    canvas right  → yaw +20°
- *     ny ∈ [-1,1]: canvas top   → pitch -20°,   canvas bottom → pitch +13.7°
- *   Pointer outside the canvas is clamped.
+ *   Normalisation is relative to the VIEWPORT (not the canvas rect —
+ *   the mobile stage can be wider than the screen, and a screen-edge
+ *   touch must still reach the extreme pose):
+ *     nx ∈ [-1,1]: screen left  → yaw -20°,    screen right  → yaw +20°
+ *     ny ∈ [-1,1]: screen top   → pitch -20°,   screen bottom → pitch +13.7°
+ *   Pointer outside the viewport is clamped.
+ *
+ * ── Touch model ──────────────────────────────────────────────────────────────
+ *   Unified Pointer Events: pointerdown starts a drag immediately,
+ *   pointermove tracks the finger, pointerup/pointercancel (touch/pen)
+ *   begins the distance-aware return to the canonical neutral pose.
+ *   Re-engaging mid-return starts a HANDOFF from the displayed pose —
+ *   the pose is never reset. The stage sets touch-action: none (the
+ *   page has no scrollable content); viewport zoom is never disabled.
+ *
+ * ── Opening gate ─────────────────────────────────────────────────────────────
+ *   Until App signals `interactive` (preloader fully lifted), pointer
+ *   input is recorded but does not move the portrait: the opening
+ *   always finishes on the exact front-facing frame, and the first
+ *   movement afterwards is a smooth HANDOFF from neutral — never a
+ *   snap sideways because the visitor happened to move during loading.
  *
  * ── Smoothing (TRACKING only) ────────────────────────────────────────────────
  *   alpha = 1 − exp(−Δt / TAU_MS)
@@ -39,8 +56,8 @@ import { useEffect, useRef, useCallback } from 'react';
 import {
   COLS, ROWS,
   YAW_VALUES, PITCH_VALUES,
-  NEUTRAL_YAW, NEUTRAL_PITCH,
   normalizedToYawPitch,
+  normalizePointerToViewport,
   yawPitchToFractionalGrid,
   selectFrameIndex,
   damp,
@@ -50,6 +67,11 @@ import {
   handoffDurationMs,
   clamp,
 } from './frameData.js';
+import { CANONICAL_NEUTRAL } from './neutral.js';
+import { currentStageLayout, computeDrawRect } from './stageLayout.js';
+
+const NEUTRAL_YAW = CANONICAL_NEUTRAL.yaw;
+const NEUTRAL_PITCH = CANONICAL_NEUTRAL.pitch;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const FRAME_SIZE         = 512;
@@ -75,9 +97,21 @@ const MODE_RETURNING = 'returning';
 const MODE_HANDOFF   = 'handoff';
 
 // ── Component ──────────────────────────────────────────────────────────────────
-export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, prioritize, onFirstDraw }) {
+export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, prioritize, onFirstDraw, interactive = false, showDiagnostics = false }) {
   const canvasRef = useRef(null);
   const rafRef    = useRef(null);
+
+  // Opening gate: false until the preloader has fully lifted.
+  const interactiveRef = useRef(interactive);
+  // Latest pointer target recorded while the gate was closed.
+  const pendingTargetRef = useRef(null);
+  // Dev-only pose readout (diagnostics.js) — never in production default.
+  const showDiagnosticsRef = useRef(showDiagnostics);
+  showDiagnosticsRef.current = showDiagnostics;
+  // Responsive art direction (stageLayout.js): which optical-centre
+  // transform the draw step applies. Updated on resize/orientation.
+  const layoutRef = useRef(null);
+  if (layoutRef.current === null) layoutRef.current = currentStageLayout();
 
   // Current displayed yaw/pitch (mutated every RAF tick)
   const curRef = useRef({ yaw: NEUTRAL_YAW, pitch: NEUTRAL_PITCH });
@@ -119,6 +153,12 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
   // Previous RAF timestamp for Δt
   const lastTsRef = useRef(null);
 
+  // Wake callback for the draw loop: the loop stops completely when
+  // the portrait is settled at rest (no per-frame work at all), and
+  // pointer input / return timers call this to restart it.
+  const wakeRef = useRef(null);
+  const wake = useCallback(() => { wakeRef.current?.(); }, []);
+
   // ── Helpers ───────────────────────────────────────────────────────────────────
   function clearIdleTimer() {
     if (idleTimerRef.current !== null) {
@@ -129,6 +169,13 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
 
   function beginReturn() {
     const cur  = curRef.current;
+    // Already resting on the canonical neutral frame: nothing to
+    // animate — quietly re-arm the idle check without waking the loop.
+    if (poseDistanceDeg(cur.yaw, cur.pitch, NEUTRAL_YAW, NEUTRAL_PITCH) < 0.05) {
+      scheduleIdleReset();
+      return;
+    }
+    wake();
     const anim = animRef.current;
     anim.mode       = MODE_RETURNING;
     anim.startYaw   = cur.yaw;
@@ -150,6 +197,7 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
 
   // ── Pointer handler ────────────────────────────────────────────────────────
   function handlePointer(clientX, clientY) {
+    wake();
     // Jitter filter
     const prev = lastPtrRef.current;
     if (prev.x !== null) {
@@ -159,15 +207,21 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
     }
     lastPtrRef.current = { x: clientX, y: clientY };
 
-    // Normalise to canvas rect
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect  = canvas.getBoundingClientRect();
-    const nx    = clamp((clientX - rect.left) / rect.width  * 2 - 1, -1, 1);
-    const ny    = clamp((clientY - rect.top)  / rect.height * 2 - 1, -1, 1);
+    // Normalise to the viewport (see header: stage may exceed screen width)
+    const { nx, ny } = normalizePointerToViewport(
+      clientX, clientY, window.innerWidth, window.innerHeight,
+    );
     const { yaw, pitch } = normalizedToYawPitch(nx, ny);
     const clampedYaw   = clamp(yaw,   YAW_MIN,   YAW_MAX);
     const clampedPitch = clamp(pitch, PITCH_MIN, PITCH_MAX);
+
+    // Opening gate: record where the visitor is pointing, but the
+    // portrait stays on the canonical neutral frame until App lifts
+    // the preloader; the stored target then drives a smooth handoff.
+    if (!interactiveRef.current) {
+      pendingTargetRef.current = { yaw: clampedYaw, pitch: clampedPitch };
+      return;
+    }
 
     const anim = animRef.current;
 
@@ -208,6 +262,29 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
     }
   }
 
+  // ── Opening gate ──────────────────────────────────────────────────────────
+  // When App lifts the preloader (interactive → true), hand off smoothly
+  // from the displayed pose (neutral) to wherever the visitor is already
+  // pointing, if anywhere meaningful — otherwise just start the idle clock.
+  useEffect(() => {
+    const was = interactiveRef.current;
+    interactiveRef.current = interactive;
+    if (!interactive || was) return;
+    const pending = pendingTargetRef.current;
+    pendingTargetRef.current = null;
+    if (pending && poseDistanceDeg(curRef.current.yaw, curRef.current.pitch, pending.yaw, pending.pitch) > 0.5) {
+      const anim = animRef.current;
+      anim.mode       = MODE_HANDOFF;
+      anim.startYaw   = curRef.current.yaw;
+      anim.startPitch = curRef.current.pitch;
+      anim.startTs    = null;
+      anim.duration   = handoffDurationMs(poseDistanceDeg(curRef.current.yaw, curRef.current.pitch, pending.yaw, pending.pitch));
+      tgtRef.current  = { yaw: pending.yaw, pitch: pending.pitch };
+    } else {
+      scheduleIdleReset();
+    }
+  }, [interactive]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // ── Event listeners ────────────────────────────────────────────────────────
   useEffect(() => {
     // Pointer Events unify mouse / touch / pen — the old separate
@@ -215,6 +292,12 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
     // touch-action: none (the page has no scrollable content), so touch
     // drags track the portrait without fighting browser gestures.
     const onPointerMove = (e) => handlePointer(e.clientX, e.clientY);
+    // A touch (or pen) makes contact: respond from the first pixel,
+    // don't wait for the first move event.
+    const onPointerDown = (e) => {
+      lastPtrRef.current = { x: null, y: null }; // bypass jitter filter for a fresh contact
+      handlePointer(e.clientX, e.clientY);
+    };
 
     // Pointer left the window or the window lost focus: return to neutral
     // sooner than the generic idle timeout.
@@ -226,23 +309,40 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
     };
     const onPointerOut = (e) => { if (!e.relatedTarget) beginReturnSoon(); };
     const onBlur = () => beginReturnSoon();
+    // Touch/pen release or cancellation: the gesture is over — begin
+    // the (distance-aware, interruptible) return to neutral promptly.
+    // Mouse-up is not a release: the cursor is still present.
+    const onPointerEnd = (e) => { if (e.pointerType !== 'mouse') beginReturnSoon(); };
 
     const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     const applyMotionPref = () => { reducedMotionRef.current = motionQuery.matches; };
     applyMotionPref();
     motionQuery.addEventListener?.('change', applyMotionPref);
 
+    const applyLayout = () => { layoutRef.current = currentStageLayout(); };
+    applyLayout();
+
     window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('pointerup', onPointerEnd, { passive: true });
+    window.addEventListener('pointercancel', onPointerEnd, { passive: true });
     document.documentElement.addEventListener('pointerout', onPointerOut);
     window.addEventListener('blur', onBlur);
+    window.addEventListener('resize', applyLayout);
+    window.addEventListener('orientationchange', applyLayout);
 
     // Start 2-second countdown immediately on mount
     scheduleIdleReset();
 
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointerup', onPointerEnd);
+      window.removeEventListener('pointercancel', onPointerEnd);
       document.documentElement.removeEventListener('pointerout', onPointerOut);
       window.removeEventListener('blur', onBlur);
+      window.removeEventListener('resize', applyLayout);
+      window.removeEventListener('orientationchange', applyLayout);
       motionQuery.removeEventListener?.('change', applyMotionPref);
       clearIdleTimer();
     };
@@ -313,6 +413,7 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
       hidden = document.hidden;
       // Reset the clock so resuming doesn't apply a huge clamped Δt jump.
       lastTsRef.current = null;
+      if (!hidden) wake();
     };
     document.addEventListener('visibilitychange', onVisibility);
 
@@ -405,7 +506,16 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
         Math.abs(cur.yaw   - tgt.yaw)   > 0.001 ||
         Math.abs(cur.pitch - tgt.pitch) > 0.001;
 
-      if (idx === lastIdxRef.current && !isAnimating) return;
+      if (idx === lastIdxRef.current && !isAnimating) {
+        // Settled at rest: stop the loop entirely. No draws, no ticks,
+        // no CPU — pointer input, the idle/return timers and tab
+        // visibility wake it again via wakeRef. The clock resets so
+        // the next tick starts from a clean Δt (no time jump).
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+        lastTsRef.current = null;
+        return;
+      }
       lastIdxRef.current = idx;
 
       // ── Draw ──────────────────────────────────────────────────────────────────
@@ -415,7 +525,11 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
       }
 
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      // Optical-centre art direction (stageLayout.js): the same
+      // measured transform for every frame — desktop is the identity,
+      // portrait phones/tablets lift the face to its designed anchor.
+      const rect = computeDrawRect(canvas.width, layoutRef.current);
+      ctx.drawImage(img, rect.dx, rect.dy, rect.size, rect.size);
 
       // The preloader fade is gated on this — the first frame actually
       // painted — not merely on the loader reporting the centre frame
@@ -425,9 +539,11 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
         if (onFirstDraw) onFirstDraw();
       }
 
-      // Pose readout (technical micro-detail, bottom-right in App):
-      // direct DOM write on frame change only — no React re-render.
-      const readout = document.getElementById('pose-readout');
+      // Pose readout — DEV-ONLY diagnostic (diagnostics.js): App only
+      // mounts the element when diagnostics are enabled, and this
+      // write is additionally gated. Direct DOM write on frame change
+      // only — no React re-render. Absent from the default experience.
+      const readout = showDiagnosticsRef.current ? document.getElementById('pose-readout') : null;
       if (readout) {
         const { col, row } = { col: idx % COLS, row: Math.floor(idx / COLS) };
         const fmt = (v) => `${v < 0 ? '−' : '+'}${Math.abs(v).toFixed(1).padStart(4, '0')}°`;
@@ -435,15 +551,23 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
       }
     };
 
+    wakeRef.current = () => {
+      if (rafRef.current === null && !document.hidden) {
+        lastTsRef.current = null;
+        rafRef.current = requestAnimationFrame(draw);
+      }
+    };
+
     rafRef.current = requestAnimationFrame(draw);
     return () => {
+      wakeRef.current = null;
       document.removeEventListener('visibilitychange', onVisibility);
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
     };
-  }, [getImage, loadedSet, isCenterLoaded, prioritize, onFirstDraw]);
+  }, [getImage, loadedSet, isCenterLoaded, prioritize, onFirstDraw]); // eslint-disable-line react-hooks/exhaustive-deps -- wake is a stable useCallback; scheduleIdleReset/beginReturn operate only on refs and timers
 
   return (
     <canvas
