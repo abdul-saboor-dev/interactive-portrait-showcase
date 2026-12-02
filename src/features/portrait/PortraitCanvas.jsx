@@ -431,7 +431,7 @@ export default function PortraitCanvas({ getImage, loadedSet, isCenterLoaded, pr
       if (readout) {
         const { col, row } = { col: idx % COLS, row: Math.floor(idx / COLS) };
         const fmt = (v) => `${v < 0 ? '−' : '+'}${Math.abs(v).toFixed(1).padStart(4, '0')}°`;
-        readout.textContent = `YAW ${fmt(YAW_VALUES[col])} · PITCH ${fmt(PITCH_VALUES[row])} · ${String(idx).padStart(3, '0')} / 339`;
+        readout.textContent = `YAW ${fmt(YAW_VALUES[col])} · PITCH ${fmt(PITCH_VALUES[row])} · FRAME ${idx + 1} / 340`;
       }
     };
 

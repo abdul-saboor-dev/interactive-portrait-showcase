@@ -227,6 +227,7 @@
 
 /* ── Reduced motion: no fades, no transitions ── */
 @media (prefers-reduced-motion: reduce) {
+  .halftone-overlay { transition: none; }
   .preloader { transition: none; }
   .preloader-fill { transition: none; }
   .caption-bottom { transition: none; }
